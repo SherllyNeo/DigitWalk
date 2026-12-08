@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!-- boilerPlate -->
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>digitWalk</title>
+<style>
+/* boilerPlate: reset, dark theme, touch-friendly controls */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: #0d0f14; color: #e6e6e6; font: 14px system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
+button, select, input { background: #232837; color: inherit; border: 1px solid #3a4152; border-radius: 8px;
+  padding: 8px 10px; font: inherit; min-height: 38px; touch-action: manipulation; }
+button { cursor: pointer; } button:active { background: #3b4a6b; }
+input[type=range] { padding: 0; accent-color: #60a5fa; height: 32px; }
+
+/* Layout: drawing left, controls right. Phones and portrait tablets stack them. */
+#app { display: flex; height: 100vh; height: 100dvh; }
+#stage { flex: 1; position: relative; min-width: 0; overflow: hidden; touch-action: none; }
+#side { width: 330px; overflow-y: auto; padding: 12px; padding-bottom: max(12px, env(safe-area-inset-bottom));
+  display: grid; gap: 12px; align-content: start; background: #11141b; border-left: 1px solid #2a2f3a; }
+@media (max-width: 720px), (orientation: portrait) and (max-width: 1100px) {
+  #app { flex-direction: column; height: auto; }
+  #stage { flex: none; height: 60vh; height: 60dvh; }
+  #side { width: auto; border-left: 0; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+}
+#c { position: absolute; inset: 0; }
+#top { position: absolute; top: 10px; left: 14px; right: 14px; pointer-events: none; }
+#numText { font: clamp(14px, 3.5vw, 18px) ui-monospace, monospace; white-space: nowrap; overflow: hidden; }
+#numText b { background: #fff3; border-radius: 3px; }
+#stats { opacity: .7; margin-top: 4px; font-size: 12px; }
+.box { background: #171a23; border: 1px solid #2a2f3a; border-radius: 10px; padding: 12px;
+  display: grid; grid-template-columns: 90px 1fr 54px; gap: 8px; align-items: center; }
+.row { grid-column: 1 / -1; display: flex; gap: 6px; flex-wrap: wrap; }
+.row input { flex: 1; min-width: 0; }
+#notes { grid-template-columns: 1fr 1fr; gap: 3px 12px; font-size: 12px; justify-items: start; }
+#notes i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+#notes .on { color: #fff; font-weight: 700; }
+#rose { grid-column: 1 / -1; justify-self: center; width: 200px; height: 200px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <main id="stage">
+    <canvas id="c"></canvas>
+    <div id="top"><div id="numText"></div><div id="stats"></div></div>
+  </main>
+  <aside id="side">
+    <div class="box">
+      <label for="constant">Constant</label><select id="constant" style="grid-column: span 2"></select>
+      <input id="customIn" class="row" placeholder="Paste a number, e.g. 1.2020569031…" hidden>
+      <label for="speed">Speed</label><input id="speed" type="range" min="0" max="100" value="45"><span id="speedVal"></span>
+      <label for="delta">Step size δ</label><input id="delta" type="range" min="0.1" max="5" step="0.1" value="1"><span id="deltaVal">1.0</span>
+      <div class="row">
+        <button id="play">Pause</button><button id="back">◀ Step</button><button id="fwd">Step ▶</button>
+        <button id="reset">Reset</button><button id="sound">Sound: off</button><button id="png">Save PNG</button>
+      </div>
+      <label for="goto">Go to digit #</label>
+      <div class="row" style="grid-column: span 2"><input id="goto" type="number" inputmode="numeric" min="0" value="100"><button id="gotoBtn">Go</button></div>
+      <label for="find">Find digits</label>
+      <div class="row" style="grid-column: span 2"><input id="find" inputmode="numeric" placeholder="e.g. 999999"><button id="findBtn">Find</button></div>
+      <div id="lookup" class="row"></div>
+    </div>
+    <div id="notes" class="box"><canvas id="rose" width="400" height="400"></canvas></div>
+  </aside>
+</div>
+
+<script>
+const $ = id => document.getElementById(id); // boilerPlate
+
+// ---- Exact digits: BigInt numbers scaled by 10^P ----
+const N = 10000, P = N + 12, ONE = 10n ** BigInt(P);  // 12 extra digits soak up rounding error
+
+// Series for atan(1/x) (alternating signs) or atanh(1/x): sum ±1 / ((2k+1)·x^(2k+1))
+const arc = (x, alternating) => {
+  let sum = 0n, term = ONE / BigInt(x);
+  for (let k = 0n; term; k++, term /= BigInt(x * x)) sum += (alternating && k % 2n ? -term : term) / (2n * k + 1n);
+  return sum;
+};
+const sqrt = a => { // Newton's method, starting above the answer
+  const target = BigInt(a) * ONE * ONE;
+  let x = BigInt(Math.ceil(Math.sqrt(a)) + 1) * ONE, next;
+  while ((next = (x + target / x) / 2n) < x) x = next;
+  return x;
+};
+const eSeries = () => { let sum = 0n, term = ONE; for (let k = 1n; term; k++) { sum += term; term /= k; } return sum; }; // sum 1/k!
+const pi = () => 16n * arc(5, true) - 4n * arc(239, true); // Machin's formula
+const ln2 = () => 2n * arc(3);
+
+// key: [symbol, menu label, maker]. Makers return a scaled BigInt or a "int.frac" string.
+const CONSTANTS = {
+  e:       ["e", "e ≈ 2.71828…", eSeries],
+  pi:      ["π", "π ≈ 3.14159…", pi],
+  tau:     ["τ", "τ = 2π ≈ 6.28318…", () => 2n * pi()],
+  sqrt2:   ["√2", "√2 ≈ 1.41421…", () => sqrt(2)],
+  sqrt3:   ["√3", "√3 ≈ 1.73205…", () => sqrt(3)],
+  phi:     ["φ", "φ golden ratio ≈ 1.61803…", () => (ONE + sqrt(5)) / 2n],
+  ln2:     ["ln 2", "ln 2 ≈ 0.69314…", ln2],
+  ln10:    ["ln 10", "ln 10 ≈ 2.30258…", () => 3n * ln2() + 2n * arc(9)], // ln 10 = 3 ln 2 + ln(5/4)
+  champ:   ["C₁₀", "Champernowne 0.123456789101…", () => "0." + Array.from({ length: 3000 }, (_, i) => i + 1).join("")],
+  seventh: ["1/7", "1/7 = 0.142857… (repeats)", () => "0." + "142857".repeat(N / 6 + 1)],
+  random:  ["rand", "Random digits (for comparison)", () => "0." + Array.from({ length: N }, () => Math.random() * 10 | 0).join("")],
+  custom:  ["x", "Custom digits…", () => $("customIn").value.replace(/[^\d.]/g, "") || "0"],
+};
+function toParts(v) { 
+  if (typeof v === "bigint") { const s = v.toString().padStart(P + 1, "0"); v = s.slice(0, -P) + "." + s.slice(-P); }
+  const [int, frac = ""] = v.split(".");
+  return { int: int || "0", frac: frac.slice(0, N) };
+}
+
+// ---- Directions (10th roots of unity: 0 -> right, anticlockwise; screen y is flipped), colours, notes ----
+const DIRS = Array.from({ length: 10 }, (_, d) => [Math.cos(d * Math.PI / 5), -Math.sin(d * Math.PI / 5)]);
+const COLORS = ["#ff5c5c", "#ff9f43", "#ffd93d", "#a3e635", "#34d399", "#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#f5f5f5"];
+const NOTES = [["C4", 261.63], ["D4", 293.66], ["E4", 329.63], ["G4", 392], ["A4", 440],
+               ["C5", 523.25], ["D5", 587.33], ["E5", 659.25], ["G5", 783.99], ["A5", 880]];
+
+// ---- State: xs[i], ys[i] = position after i digits ----
+const cache = {}, counts = Array(10).fill(0);
+let num, digits = [], xs = [0], ys = [0], count = 0, delta = 1, paused = false, soundOn = false;
+let acc = 0, cam = { x: 0, y: 0, s: 40 }, W = 300, H = 300, findMsg = "", audio;
+
+function loadConstant() {
+  const key = $("constant").value, fresh = key === "random" || key === "custom";
+  $("customIn").hidden = key !== "custom";
+  num = (!fresh && cache[key]) || (cache[key] = toParts(CONSTANTS[key][2]()));
+  num.symbol = CONSTANTS[key][0];
+  digits = [...num.frac].map(Number);
+  reset();
+}
+function reset() { xs = [0]; ys = [0]; count = acc = 0; counts.fill(0); findMsg = ""; cam = { x: 0, y: 0, s: Math.min(W, H) / 8 }; }
+function stepForward() {
+  if (count >= digits.length) return -1;
+  const d = digits[count++];
+  counts[d]++;
+  xs[count] = xs[count - 1] + DIRS[d][0] * delta;
+  ys[count] = ys[count - 1] + DIRS[d][1] * delta;
+  return d;
+}
+function stepBack() { if (count) counts[digits[--count]]--; }
+function jumpTo(n) {
+  n = Math.max(0, Math.min(digits.length, n | 0));
+  while (count > n) stepBack();
+  while (count < n) stepForward();
+  cam = cameraTarget();
+}
+function playNote(d) {
+  if (!soundOn || d < 0) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = "triangle"; o.frequency.value = NOTES[d][1];
+  g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(1e-4, t + 0.25);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(t + 0.26);
+}
+const speed = () => 0.5 * 10 ** ($("speed").value / 25); // log slider: 0.5 → 5000 digits/s
+
+// ---- Dynamic zoom: fit the walk's bounding box below the readout ----
+const TOP = 64;
+function cameraTarget() {
+  const vx = xs.slice(0, count + 1), vy = ys.slice(0, count + 1), pad = 4 * delta;
+  const [x0, x1, y0, y1] = [Math.min(...vx), Math.max(...vx), Math.min(...vy), Math.max(...vy)];
+  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2,
+           s: Math.min(W * 0.9 / (x1 - x0 + pad), Math.max(40, H - TOP) * 0.9 / (y1 - y0 + pad), Math.min(W, H) / 8) };
+}
+
+// ---- Drawing ----
+function dot(ctx, x, y, r, color, glow = 0) {
+  ctx.fillStyle = ctx.shadowColor = color; ctx.shadowBlur = glow;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill(); ctx.shadowBlur = 0;
+}
+function drawWalk() {
+  const ctx = $("c").getContext("2d"), dpr = devicePixelRatio || 1;
+  const X = x => W / 2 + (x - cam.x) * cam.s, Y = y => TOP + (H - TOP) / 2 + (y - cam.y) * cam.s;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0d0f14"; ctx.fillRect(0, 0, W, H);
+  ctx.lineWidth = Math.max(0.6, Math.min(3, cam.s * delta * 0.12)); ctx.lineCap = "round";
+  // Segments are batched by age band (older = fainter) and digit colour: few strokes, fast with 10,000 steps
+  const band = Math.ceil(count / 24) || 1;
+  for (let b = 0; b < count; b += band) {
+    const end = Math.min(count, b + band);
+    ctx.globalAlpha = 0.25 + 0.75 * end / count;
+    for (let d = 0; d < 10; d++) {
+      ctx.strokeStyle = COLORS[d]; ctx.beginPath();
+      for (let i = b; i < end; i++) if (digits[i] === d) { ctx.moveTo(X(xs[i]), Y(ys[i])); ctx.lineTo(X(xs[i + 1]), Y(ys[i + 1])); }
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+  dot(ctx, X(0), Y(0), 4, "#fff");                                          // start
+  dot(ctx, X(xs[count]), Y(ys[count]), 5, COLORS[digits[count - 1]] || "#fff", 14); // walker
+}
+function drawRoots(active) { // spoke per digit; length = how often it has appeared. This looks so cool
+  const c = $("rose").getContext("2d"), max = Math.max(1, ...counts);
+  c.setTransform(2, 0, 0, 2, 0, 0); c.clearRect(0, 0, 200, 200);
+  c.strokeStyle = "#fff3"; c.lineWidth = 1; c.beginPath(); c.arc(100, 100, 70, 0, 2 * Math.PI); c.stroke();
+  c.textAlign = "center"; c.textBaseline = "middle";
+  DIRS.forEach(([dx, dy], d) => {
+    const on = d === active, len = 18 + 52 * counts[d] / max;
+    c.globalAlpha = on ? 1 : 0.7; c.strokeStyle = c.fillStyle = COLORS[d]; c.lineWidth = on ? 4 : 2;
+    c.beginPath(); c.moveTo(100, 100); c.lineTo(100 + dx * len, 100 + dy * len); c.stroke();
+    c.font = (on ? "bold 16px" : "14px") + " monospace"; c.fillText(d, 100 + dx * 86, 100 + dy * 86);
+  });
+  c.globalAlpha = 1;
+}
+const noteEls = NOTES.map(() => $("notes").appendChild(document.createElement("span")));
+function updateText() {
+  const d = digits[count - 1], fit = Math.max(5, Math.floor((W - 30) / 11) - num.symbol.length - 8);
+  const start = Math.max(0, count - fit); // show only the latest digits that fit on one line
+  $("numText").innerHTML = count ? `${num.symbol} = ${num.int}.${start ? "…" : ""}${num.frac.slice(start, count - 1)}<b>${d}</b>`
+                                 : `${num.symbol} = ${num.int}.0`;
+  $("stats").textContent = `${count.toLocaleString()} / ${digits.length.toLocaleString()} digits · ` +
+    `distance ${Math.hypot(xs[count], ys[count]).toFixed(1)} · random-walk typical √n·δ ≈ ${(Math.sqrt(count) * delta).toFixed(1)}`;
+  $("lookup").textContent = (findMsg ? findMsg + " · " : "") +
+    (count ? `Digit #${count} is ${d} (${36 * d}°, ${NOTES[d][0]})` : "At the start");
+  noteEls.forEach((el, i) => { el.className = i === d ? "on" : "";
+    el.innerHTML = `<i style="background:${COLORS[i]}"></i>${i} · ${36 * i}° · ${NOTES[i][0]} · ${counts[i]}`; });
+}
+
+// ---- Main loop: advance by speed × time, ease the camera, redraw ----
+let lastT = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame); // schedule first so one bad frame can't stop the loop
+  const dt = Math.min(0.1, Math.max(0, (now - lastT) / 1000)); lastT = now;
+  try {
+    if (!paused) {
+      acc += speed() * dt;
+      let d = -1;
+      for (let n = Math.min(acc | 0, 2000); n > 0; n--) { const r = stepForward(); if (r >= 0) d = r; }
+      if (d >= 0 && speed() <= 30) playNote(d);
+      acc %= 1;
+    }
+    const t = cameraTarget(), k = 1 - 0.001 ** dt; // frame-rate independent easing
+    for (const p of ["x", "y", "s"]) cam[p] += (t[p] - cam[p]) * k;
+    drawWalk(); drawRoots(digits[count - 1] ?? -1); updateText();
+  } catch (err) { console.error(err); }
+}
+
+// ---- Controls ----
+const setPaused = p => $("play").textContent = (paused = p) ? "Play" : "Pause";
+const showSpeed = () => $("speedVal").textContent = (speed() < 10 ? speed().toFixed(1) : Math.round(speed())) + "/s";
+const onEnter = (id, btn) => $(id).addEventListener("keydown", e => e.key === "Enter" && $(btn).click());
+$("constant").innerHTML = Object.entries(CONSTANTS).map(([k, [, label]]) => `<option value="${k}">${label}</option>`).join("");
+$("constant").onchange = $("customIn").onchange = loadConstant;
+$("speed").oninput = showSpeed;
+$("delta").oninput = () => { // rebuild the same walk at the new step size
+  const n = count; delta = +$("delta").value; $("deltaVal").textContent = delta.toFixed(1); reset(); jumpTo(n);
+};
+$("play").onclick = () => setPaused(!paused);
+$("fwd").onclick = () => { setPaused(true); playNote(stepForward()); };
+$("back").onclick = () => { setPaused(true); stepBack(); playNote(digits[count - 1] ?? -1); };
+$("reset").onclick = reset;
+$("sound").onclick = () => { // audio must start inside a tap/click on iOS and Android
+  audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume();
+  $("sound").textContent = "Sound: " + ((soundOn = !soundOn) ? "on" : "off");
+};
+$("gotoBtn").onclick = () => { setPaused(true); jumpTo(+$("goto").value); };
+$("findBtn").onclick = () => { // jump to the end of the first match, e.g. π's 999999 at digit 762
+  const seq = $("find").value.replace(/\D/g, ""), i = seq ? num.frac.indexOf(seq) : -1;
+  findMsg = i < 0 ? `"${seq}" not in first ${digits.length} digits` : `"${seq}" starts at digit #${i + 1}`;
+  if (i >= 0) { setPaused(true); jumpTo(i + seq.length); }
+};
+$("png").onclick = () => Object.assign(document.createElement("a"),
+  { download: `digitWalk-${num.symbol}-${count}.png`, href: $("c").toDataURL() }).click();
+$("stage").onclick = () => setPaused(!paused); // tap the drawing to pause / play
+onEnter("goto", "gotoBtn"); onEnter("find", "findBtn");
+addEventListener("keydown", e => { // space = play/pause, arrows = step
+  if (/INPUT|SELECT/.test(e.target.tagName)) return;
+  if (e.key === " ") { e.preventDefault(); $("play").click(); }
+  if (e.key === "ArrowRight") $("fwd").click();
+  if (e.key === "ArrowLeft") $("back").click();
+});
+
+// boilerPlate: keep the canvas sharp and sized to its area (rotation, resizing, pane changes)
+function resize() {
+  const r = $("stage").getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  W = Math.max(50, r.width); H = Math.max(50, r.height);
+  Object.assign($("c"), { width: Math.round(W * dpr), height: Math.round(H * dpr) });
+  Object.assign($("c").style, { width: W + "px", height: H + "px" });
+}
+new ResizeObserver(resize).observe($("stage"));
+addEventListener("resize", resize);
+
+resize(); showSpeed(); loadConstant();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
